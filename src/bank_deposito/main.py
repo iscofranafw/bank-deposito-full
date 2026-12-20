@@ -479,7 +479,7 @@ body:not([data-route="dashboard"]) .workflow{display:none}
         <div><label for="filterPrevious">Penawaran sebelumnya</label><select id="filterPrevious"><option value="">Semua hasil</option></select></div>
         <div><label for="filterMarital">Status perkawinan</label><select id="filterMarital"><option value="">Semua status</option></select></div>
         <div><label for="filterBand">Kelompok peluang</label><select id="filterBand"><option value="">Semua peluang</option><option value="0-0.05">Di bawah 5%</option><option value="0.05-0.10">5% sampai di bawah 10%</option><option value="0.10-0.20">10% sampai di bawah 20%</option><option value="0.20-0.40">20% sampai di bawah 40%</option><option value="0.40-1.01">40% ke atas</option></select></div>
-        <button id="resetDashboardFilters" class="filter-reset" type="button">Atur ulang penyaring</button>
+        <button id="resetDashboardFilters" class="filter-reset" type="button">Filter</button>
       </div>
       <div id="dashboardContent" aria-live="polite">
         <p class="dashboard-empty">Memuat ringkasan nasabah…</p>
