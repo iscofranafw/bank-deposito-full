@@ -1,0 +1,161 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bank_deposito}
+      POSTGRES_USER: ${POSTGRES_USER:-bank_deposito}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bank_deposito_local_dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-bank_deposito} -d $${POSTGRES_DB:-bank_deposito}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  mlflow:
+    build: .
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - sqlite:////mlflow/mlflow.db
+      - --default-artifact-root
+      - /mlflow/artifacts
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --allowed-hosts
+      - "${MLFLOW_ALLOWED_HOSTS:-mlflow:5000,localhost:5000,127.0.0.1:5000}"
+    ports:
+      - "${MLFLOW_BIND_HOST:-127.0.0.1}:${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_data:/mlflow
+    restart: unless-stopped
+
+  bootstrap:
+    build: .
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://bank_deposito:bank_deposito_local_dev@db:5432/bank_deposito}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      DATASET_PATH: /app/data/raw/bank-additional-full.csv
+      ARTIFACT_DIR: /app/artifacts
+      RAG_MANIFEST: /app/docs/sources.json
+      RAG_INDEX_PATH: /app/data/rag/index.joblib
+      HYBRID_SEARCH_ENABLED: ${HYBRID_SEARCH_ENABLED:-true}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small-q8}
+      EMBEDDING_CACHE_DIR: ${EMBEDDING_CACHE_DIR:-/app/data/rag/model-cache}
+      EMBEDDING_THREADS: ${EMBEDDING_THREADS:-2}
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    command:
+      - python
+      - -m
+      - bank_deposito.bootstrap
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://bank_deposito:bank_deposito_local_dev@db:5432/bank_deposito}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MODEL_PATH: ${MODEL_PATH:-/app/artifacts/champion.joblib}
+      RAG_INDEX_PATH: ${RAG_INDEX_PATH:-/app/data/rag/index.joblib}
+      HYBRID_SEARCH_ENABLED: ${HYBRID_SEARCH_ENABLED:-true}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small-q8}
+      EMBEDDING_CACHE_DIR: ${EMBEDDING_CACHE_DIR:-/app/data/rag/model-cache}
+      EMBEDDING_THREADS: ${EMBEDDING_THREADS:-2}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+    ports:
+      - "${API_BIND_HOST:-127.0.0.1}:${API_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+      bootstrap:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  pipeline:
+    build: .
+    profiles: ["jobs"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://bank_deposito:bank_deposito_local_dev@db:5432/bank_deposito}
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - bank_deposito.pipeline
+      - --input
+      - /app/data/raw/bank-additional-full.csv
+      - --report
+      - /app/data/processed/pipeline_report.json
+
+  training:
+    build: .
+    profiles: ["jobs"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://bank_deposito:bank_deposito_local_dev@db:5432/bank_deposito}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    command:
+      - python
+      - -m
+      - bank_deposito.training
+      - --database-url
+      - ${DATABASE_URL:-postgresql+psycopg://bank_deposito:bank_deposito_local_dev@db:5432/bank_deposito}
+      - --output-dir
+      - /app/artifacts
+      - --mlflow-tracking-uri
+      - ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+
+  rag-ingest:
+    build: .
+    profiles: ["jobs"]
+    environment:
+      HYBRID_SEARCH_ENABLED: ${HYBRID_SEARCH_ENABLED:-true}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small-q8}
+      EMBEDDING_CACHE_DIR: ${EMBEDDING_CACHE_DIR:-/app/data/rag/model-cache}
+      EMBEDDING_THREADS: ${EMBEDDING_THREADS:-2}
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    command:
+      - python
+      - -m
+      - bank_deposito.rag
+      - --manifest
+      - /app/docs/sources.json
+      - --index
+      - /app/data/rag/index.joblib
+      - --report
+      - /app/data/rag/ingest_report.json
+
+volumes:
+  postgres_data:
+  mlflow_data:
