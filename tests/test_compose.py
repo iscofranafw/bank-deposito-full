@@ -21,7 +21,11 @@ def test_compose_and_secret_hygiene():
     assert "API_BIND_HOST" in str(services["api"]["ports"])
     assert "MLFLOW_BIND_HOST" in str(services["mlflow"]["ports"])
     env_example = (ROOT / ".env.example").read_text()
-    assert "GEMINI_API_KEY=\n" in env_example
-    assert "GEMINI_MODEL=gemini-3.5-flash-lite" in env_example
+    assert "LLM_PROVIDER=gemini" in env_example
+    assert "LLM_MODEL=gemini-3.5-flash-lite" in env_example
+    assert "LLM_API_KEY=" in env_example
+    assert "LLM_BASE_URL=" in env_example
+    assert "LLM_PROVIDER" in services["api"]["environment"]
+    assert "LLM_MODEL" in services["api"]["environment"]
     assert ".env" in (ROOT / ".gitignore").read_text().splitlines()
     assert ";" not in (ROOT / "README.md").read_text()

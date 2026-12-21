@@ -1,9 +1,11 @@
 """Agent LangChain dan LangGraph untuk Bank Deposito.
 
 LangGraph mengatur keputusan alat. LangChain menyediakan Document,
-retriever, tool, dan ChatGoogleGenerativeAI. Tanpa key Gemini, router
-deterministik dan jawaban extractive tetap berjalan di graph yang sama.
-Isi dokumen selalu diperlakukan sebagai data, bukan instruksi.
+retriever, dan tool. Otak bahasa dipilih dari environment melalui
+LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, dan LLM_BASE_URL. Tanpa model
+bahasa, router deterministik dan jawaban extractive tetap berjalan di
+graph yang sama. Isi dokumen selalu diperlakukan sebagai data, bukan
+instruksi.
 """
 
 from __future__ import annotations
@@ -62,21 +64,64 @@ RETRIEVAL_WORDS = {
 }
 
 
+PROVIDER_ALIASES = {
+    "google": "gemini",
+    "google_genai": "gemini",
+    "claude": "anthropic",
+    "openai-compatible": "openai_compatible",
+    "openai_compatible": "openai_compatible",
+    "ollama": "openai_compatible",
+    "openrouter": "openai_compatible",
+    "off": "none",
+    "deterministic": "none",
+}
+
+
 @dataclass(frozen=True)
-class GeminiSettings:
+class LLMSettings:
+    provider: str
     api_key: str
     model: str
+    base_url: str = ""
+    temperature: float = 0.0
 
     @classmethod
-    def from_env(cls) -> "GeminiSettings":
+    def from_env(cls) -> "LLMSettings":
+        provider = os.getenv("LLM_PROVIDER", "").strip().casefold()
+        provider = PROVIDER_ALIASES.get(provider, provider)
+        legacy_key = os.getenv("GEMINI_API_KEY", "").strip()
+        legacy_model = os.getenv("GEMINI_MODEL", "").strip()
+        if not provider:
+            provider = "gemini" if legacy_key or legacy_model else "none"
+        model = os.getenv("LLM_MODEL", "").strip()
+        if not model and provider == "gemini":
+            model = legacy_model or "gemini-3.5-flash-lite"
+        api_key = os.getenv("LLM_API_KEY", "").strip()
+        if not api_key and provider == "gemini":
+            api_key = legacy_key
+        try:
+            temperature = float(os.getenv("LLM_TEMPERATURE", "0") or 0)
+        except ValueError:
+            temperature = 0.0
         return cls(
-            api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            base_url=os.getenv("LLM_BASE_URL", "").strip().rstrip("/"),
+            temperature=temperature,
         )
 
     @property
     def configured(self) -> bool:
+        if self.provider == "none" or not self.model:
+            return False
+        if self.provider == "openai_compatible":
+            return bool(self.base_url or self.api_key)
         return bool(self.api_key)
+
+
+# Nama lama dipertahankan agar kode dan tes lama tidak rusak.
+GeminiSettings = LLMSettings
 
 
 class AgentState(TypedDict, total=False):
@@ -168,26 +213,30 @@ class BankDepositAgent:
         self,
         model_service: ModelService,
         retriever: HybridRetriever,
-        settings: GeminiSettings | None = None,
+        settings: LLMSettings | None = None,
     ):
         self.model_service = model_service
         self.retriever = retriever
-        self.settings = settings or GeminiSettings.from_env()
+        self.settings = settings or LLMSettings.from_env()
         self.graph = self._build_graph()
 
     def status(self) -> dict[str, Any]:
         return {
-            "gemini_configured": self.settings.configured,
-            "gemini_model": self.settings.model,
+            "llm_provider": self.settings.provider,
+            "llm_configured": self.settings.configured,
+            "llm_model": self.settings.model or None,
+            "llm_base_url_configured": bool(self.settings.base_url),
+            "gemini_configured": self.settings.configured and self.settings.provider == "gemini",
+            "gemini_model": self.settings.model if self.settings.provider == "gemini" else None,
             "framework": "LangChain + LangGraph",
             "retrieval_status": "ready" if self.retriever.documents else "index_not_built",
             **self.retriever.status(),
             "confidence_threshold": CONFIDENCE_THRESHOLD,
             "tools": ["predict_deposit", "search_deposit_documents"],
             "message": (
-                "Gemini aktif dari environment server."
+                "Model bahasa aktif dari environment server."
                 if self.settings.configured
-                else "GEMINI_API_KEY kosong. Router deterministik dan jawaban extractive tetap aktif."
+                else "Model bahasa belum dikonfigurasi. Router deterministik dan jawaban extractive tetap aktif."
             ),
         }
 
@@ -207,18 +256,52 @@ class BankDepositAgent:
 
         return predict_deposit, search_deposit_documents
 
-    def _gemini_route(self, question: str) -> Route | None:
+    def _chat_model(self):
+        """Buat model bahasa dari environment tanpa hardcode provider."""
+        if not self.settings.configured:
+            return None
+        provider = self.settings.provider
+        if provider == "gemini":
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            return ChatGoogleGenerativeAI(
+                model=self.settings.model,
+                google_api_key=self.settings.api_key,
+                temperature=self.settings.temperature,
+            )
+        if provider in {"openai", "openai_compatible"}:
+            from langchain_openai import ChatOpenAI
+
+            kwargs: dict[str, Any] = {
+                "model": self.settings.model,
+                "api_key": self.settings.api_key or "not-needed",
+                "temperature": self.settings.temperature,
+            }
+            if self.settings.base_url:
+                kwargs["base_url"] = self.settings.base_url
+            return ChatOpenAI(**kwargs)
+        if provider == "anthropic":
+            from langchain_anthropic import ChatAnthropic
+
+            kwargs = {
+                "model": self.settings.model,
+                "api_key": self.settings.api_key,
+                "temperature": self.settings.temperature,
+            }
+            if self.settings.base_url:
+                kwargs["base_url"] = self.settings.base_url
+            return ChatAnthropic(**kwargs)
+        return None
+
+    def _llm_route(self, question: str) -> Route | None:
         if not self.settings.configured or _is_injection(question):
             return None
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-
             predict_tool, search_tool = self._tools()
-            llm = ChatGoogleGenerativeAI(
-                model=self.settings.model,
-                google_api_key=self.settings.api_key,
-                temperature=0,
-            ).bind_tools([predict_tool, search_tool])
+            chat_model = self._chat_model()
+            if chat_model is None:
+                return None
+            llm = chat_model.bind_tools([predict_tool, search_tool])
             response = llm.invoke(
                 [
                     SystemMessage(
@@ -253,7 +336,7 @@ class BankDepositAgent:
             return {"route": "help", "tools_used": [], "gemini_used": False}
         deterministic = deterministic_route(question, state.get("customer"))
         if deterministic != "unknown":
-            # Route yang sudah jelas tidak boleh diturunkan Gemini. Ini
+            # Route yang sudah jelas tidak boleh diturunkan model bahasa. Ini
             # menjaga pertanyaan campuran tetap memberi prediksi walaupun
             # bagian dokumennya nanti berconfidence rendah.
             return {
@@ -261,12 +344,12 @@ class BankDepositAgent:
                 "tools_used": [],
                 "gemini_used": False,
             }
-        gemini_route = self._gemini_route(question)
-        route = gemini_route or deterministic
+        llm_route = self._llm_route(question)
+        route = llm_route or deterministic
         return {
             "route": route,
             "tools_used": [],
-            "gemini_used": gemini_route is not None,
+            "gemini_used": llm_route is not None,
         }
 
     def _prediction_node(self, state: AgentState) -> AgentState:
@@ -287,7 +370,7 @@ class BankDepositAgent:
     def _retrieval_node(self, state: AgentState) -> AgentState:
         results, confidence = self.retriever.search_with_confidence(state["question"])
         level = float(confidence["confidence_level"])
-        # Gate confidence: dokumen lemah tidak diteruskan ke Gemini dan tidak
+        # Gate confidence: dokumen lemah tidak diteruskan ke model bahasa dan tidak
         # ditampilkan sebagai sumber. Pada pertanyaan campuran prediksi tetap
         # dipertahankan oleh compose, hanya bagian dokumen yang abstain.
         documents = (
@@ -386,13 +469,12 @@ class BankDepositAgent:
                 )
         return "\n\n".join(parts)
 
-    def _gemini_compose(self, state: AgentState, fallback: str) -> tuple[str, bool]:
+    def _llm_compose(self, state: AgentState, fallback: str) -> tuple[str, bool]:
         if not self.settings.configured:
             return fallback, False
         if state.get("route") in {"retrieval", "prediction_and_retrieval"} and not state.get("documents"):
             return fallback, False
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
 
             prediction = state.get("prediction") or {}
             evidence = {"sources": state.get("sources", [])}
@@ -402,11 +484,9 @@ class BankDepositAgent:
                     "priority": self._priority_text(prediction)[0],
                     "action": self._priority_text(prediction)[1],
                 }
-            llm = ChatGoogleGenerativeAI(
-                model=self.settings.model,
-                google_api_key=self.settings.api_key,
-                temperature=0,
-            )
+            llm = self._chat_model()
+            if llm is None:
+                return fallback, False
             response = llm.invoke(
                 [
                     SystemMessage(
@@ -501,10 +581,10 @@ class BankDepositAgent:
             )
         if route == "prediction" or not state.get("documents"):
             # Jawaban dokumen berconfidence rendah selalu deterministik.
-            # Gemini tidak diberi kesempatan menyusun jawaban dari sumber lemah.
+            # Model bahasa tidak diberi kesempatan menyusun jawaban dari sumber lemah.
             answer, gemini_used = fallback, False
         else:
-            answer, gemini_used = self._gemini_compose(state, fallback)
+            answer, gemini_used = self._llm_compose(state, fallback)
         status = "ok"
         if route == "retrieval" and not state.get("documents"):
             status = "abstained_low_confidence"
@@ -569,7 +649,7 @@ class BankDepositAgent:
         )
         # Confidence hanya bermakna untuk jawaban berbasis dokumen. Route
         # prediction, help, unknown, dan refused mengembalikan null agar
-        # tidak mengarang keyakinan Gemini atau mencampur peluang nasabah.
+        # tidak mengarang keyakinan model bahasa atau mencampur peluang nasabah.
         return {
             "status": result.get("status", "ok"),
             "route": result.get("route", "unknown"),
@@ -577,6 +657,9 @@ class BankDepositAgent:
             "prediction": result.get("prediction"),
             "sources": result.get("sources", []),
             "tools_used": result.get("tools_used", []),
+            "llm_provider": self.settings.provider,
+            "llm_model": self.settings.model or None,
+            "llm_used": bool(result.get("gemini_used", False)),
             "gemini_used": bool(result.get("gemini_used", False)),
             "confidence_level": result.get("confidence_level"),
             "confidence_label": result.get("confidence_label"),

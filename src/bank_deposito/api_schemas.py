@@ -94,6 +94,9 @@ class AgentResponse(BaseModel):
     prediction: PredictResponse | None = None
     sources: list[SourceCitation] = []
     tools_used: list[str] = []
+    llm_provider: str = "none"
+    llm_model: str | None = None
+    llm_used: bool = False
     gemini_used: bool = False
     confidence_level: float | None = Field(default=None, ge=0, le=1)
     confidence_label: Literal["Rendah", "Sedang", "Tinggi"] | None = None

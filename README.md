@@ -222,11 +222,11 @@ Profil mentah CSV tidak disimpan ke database. Riwayat pemeriksaan hanya menyimpa
 
 ## Tahap 12. Agent, retrieval, dan confidence
 
-Agent memakai LangChain dan LangGraph. LangChain menyediakan Document, text splitter, retriever, tool, dan antarmuka Gemini. LangGraph mengatur keputusan melalui StateGraph.
+Agent memakai LangChain dan LangGraph. LangChain menyediakan Document, text splitter, retriever, tool, dan antarmuka model bahasa. LangGraph mengatur keputusan melalui StateGraph.
 
 Agent hanya mempunyai dua tool, yaitu `predict_deposit` untuk memanggil model dan `search_deposit_documents` untuk mencari dokumen resmi. Pertanyaan bantuan dijawab secara deterministik. Pertanyaan peluang hanya memanggil model. Pertanyaan syarat deposito hanya mencari dokumen. Pertanyaan campuran memakai keduanya. Pertanyaan di luar cakupan tidak memanggil tool, sedangkan permintaan rahasia, data nasabah lain, perintah SQL, transfer uang, dan tool di luar daftar izin ditolak.
 
-Corpus retrieval berasal dari RIPLAY Deposito Berjangka BCA, RIPLAY Personal Deposito Berjangka Konvensional CIMB Niaga, halaman Deposito Berjangka Personal CIMB Niaga, FAQ Lembaga Penjamin Simpanan, dan pengumuman Tingkat Bunga Penjaminan LPS. Manifest sumber disimpan di `docs/sources.json`. Teks hasil unduhan, index TF-IDF, index embedding, dan cache model embedding disimpan pada folder data lokal yang diabaikan Git.
+Corpus retrieval berasal dari RIPLAY Deposito Berjangka BCA, RIPLAY Personal Deposito Berjangka Konvensional CIMB Niaga, halaman Deposito Berjangka Personal CIMB Niaga, FAQ Lembaga Penjamin Simpanan, dan pengumuman Tingkat Bunga Penjaminan LPS. Manifest sumber disimpan di [docs/sources.json](docs/sources.json). Implementasi ingestion, chunking, hybrid search, dan confidence berada di [src/bank_deposito/rag.py](src/bank_deposito/rag.py). Pengujian hybrid search berada di [tests/test_rag_hybrid.py](tests/test_rag_hybrid.py). Teks hasil unduhan, index TF-IDF, index embedding, dan cache model embedding disimpan pada folder data lokal yang diabaikan Git.
 
 ### Mengapa jumlah chunk menjadi 115
 
@@ -253,7 +253,7 @@ Retrieval sekarang memakai hybrid search, bukan TF-IDF saja. Jalur pertama adala
 
 Jalur kedua adalah embedding semantik lokal memakai model multibahasa `intfloat/multilingual-e5-small-q8` melalui FastEmbed dan ONNX. Model ini menghasilkan vektor 384 dimensi dan mendukung konteks sampai 512 token. Pertanyaan diberi awalan `query:` dan chunk dokumen diberi awalan `passage:` sesuai cara pemakaian keluarga model E5. Jalur semantik membantu pertanyaan parafrasa, misalnya pertanyaan tentang uang yang diambil lebih awal tetap dapat menemukan dokumen tentang pencairan sebelum jatuh tempo dan penalti, walaupun kata yang dipakai pengguna tidak sama persis dengan kata pada dokumen resmi.
 
-Saya memilih varian q8 karena cache model hasil pengujian berukuran sekitar 130 MB, jauh lebih kecil daripada varian fp32 yang cache ujinya sekitar 465 MB, tetapi tetap menghasilkan embedding 384 dimensi untuk corpus yang sama. Model berjalan lokal sehingga retrieval tidak membutuhkan API embedding berbayar atau kunci tambahan dan clean clone tetap dapat bekerja walaupun Gemini tidak tersedia. Konsekuensinya, bootstrap pertama perlu mengunduh model embedding sekitar 130 MB dan memakai tambahan RAM serta CPU. Cache model disimpan di `data/rag/model-cache` agar restart berikutnya tidak mengunduh ulang. Index menyimpan nama model dan dimensi embedding agar vektor lama tidak dibandingkan dengan model yang berbeda.
+Saya memilih varian q8 karena cache model hasil pengujian berukuran sekitar 130 MB, jauh lebih kecil daripada varian fp32 yang cache ujinya sekitar 465 MB, tetapi tetap menghasilkan embedding 384 dimensi untuk corpus yang sama. Model berjalan lokal sehingga retrieval tidak membutuhkan API embedding berbayar atau kunci tambahan dan clean clone tetap dapat bekerja walaupun model bahasa tidak tersedia. Konsekuensinya, bootstrap pertama perlu mengunduh model embedding sekitar 130 MB dan memakai tambahan RAM serta CPU. Cache model disimpan di `data/rag/model-cache` agar restart berikutnya tidak mengunduh ulang. Index menyimpan nama model dan dimensi embedding agar vektor lama tidak dibandingkan dengan model yang berbeda.
 
 TF-IDF dan embedding masing-masing mengambil sampai 20 kandidat. Kedua peringkat kemudian digabungkan memakai Reciprocal Rank Fusion dengan konstanta 60 dan bobot yang sama untuk kedua jalur. Saya memakai penggabungan peringkat karena skor cosine TF-IDF dan skor cosine embedding mempunyai skala serta distribusi yang berbeda, sehingga menjumlahkan skor mentahnya secara langsung dapat memberi bobot yang tidak seimbang. Chunk yang berada di peringkat atas pada kedua jalur akan naik, sedangkan chunk yang hanya kuat pada satu jalur tetap mempunyai kesempatan tampil. Metadata hasil pencarian menyimpan skor TF-IDF, skor embedding, peringkat masing-masing jalur, dan skor gabungan untuk keperluan audit internal.
 
@@ -267,10 +267,32 @@ Confidence hybrid dihitung dari lima komponen, yaitu 20 persen kekuatan TF-IDF, 
 
 Batas minimum untuk menjawab tetap 0,55. Pada kalibrasi lokal terhadap 16 pertanyaan yang didukung dokumen, termasuk beberapa parafrasa, confidence berada pada rentang sekitar 0,56 sampai 0,95. Pada 16 pertanyaan yang tidak didukung, termasuk cashback iPhone, deposito di planet Mars, harga saham, identitas direktur, dan suku bunga tahun depan, confidence akhir tidak melewati 0,49. Pertanyaan yang memuat konsep yang sama sekali tidak dikenal, tidak berada di wilayah deposito, atau meminta hal di luar cakupan corpus dibatasi paling tinggi 0,49. Pengecualian hanya diberikan apabila bukti semantik, bukti leksikal, cakupan istilah, dan kesepakatan dua jalur sama-sama kuat, agar parafrasa yang sah tidak ditolak hanya karena memakai kata baru.
 
-Di bawah batas 0,55, asisten tidak memakai Gemini untuk menyusun jawaban dokumen dan tidak menampilkan sumber yang lemah. Pada pertanyaan campuran, hasil peluang tetap diberikan, sedangkan bagian syarat deposito dinyatakan belum ditemukan apabila bukti dokumennya belum cukup. Confidence ini adalah ukuran kekuatan bukti dokumen, bukan probabilitas mutlak bahwa jawaban pasti benar.
+Di bawah batas 0,55, asisten tidak memakai model bahasa untuk menyusun jawaban dokumen dan tidak menampilkan sumber yang lemah. Pada pertanyaan campuran, hasil peluang tetap diberikan, sedangkan bagian syarat deposito dinyatakan belum ditemukan apabila bukti dokumennya belum cukup. Confidence ini adalah ukuran kekuatan bukti dokumen, bukan probabilitas mutlak bahwa jawaban pasti benar.
 Confidence hanya dipakai untuk jawaban asisten percakapan dan catatan percakapan. Confidence tidak dimasukkan ke JSON catatan prediksi karena peluang nasabah dan kekuatan bukti dokumen adalah dua hal yang berbeda.
 
-Gemini bersifat opsional. Kunci Gemini hanya dibaca dari environment server atau berkas `.env` lokal. Jika kunci kosong, router deterministik dan jawaban retrieval extractive tetap berjalan. Kunci tidak boleh dikirim melalui chat dan tidak boleh dimasukkan ke repository.
+Otak bahasa bersifat opsional dan dipilih hanya dari environment. Pengguna lain cukup mengubah berkas `.env`, lalu memulai ulang service api, tanpa mengubah kode. Variabel yang dipakai adalah `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, dan `LLM_TEMPERATURE`. Provider yang didukung adalah `gemini`, `openai`, `anthropic`, `openai_compatible`, dan `none`. Provider `openai_compatible` dapat dipakai untuk Ollama, OpenRouter, dan layanan lain yang menyediakan antarmuka OpenAI. Nama lama `GEMINI_API_KEY` dan `GEMINI_MODEL` masih diterima apabila `LLM_PROVIDER` belum diisi.
+
+Contoh memakai Gemini adalah sebagai berikut.
+
+```dotenv
+LLM_PROVIDER=gemini
+LLM_MODEL=gemini-3.5-flash-lite
+LLM_API_KEY=
+LLM_BASE_URL=
+LLM_TEMPERATURE=0
+```
+
+Contoh memakai Ollama lokal adalah sebagai berikut.
+
+```dotenv
+LLM_PROVIDER=openai_compatible
+LLM_MODEL=llama3.1
+LLM_API_KEY=
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_TEMPERATURE=0
+```
+
+Untuk OpenAI, gunakan provider `openai`. Untuk Claude, gunakan provider `anthropic`. Untuk mematikan otak bahasa, gunakan provider `none`. Jika model bahasa kosong atau gagal dipanggil, router deterministik dan jawaban retrieval extractive tetap berjalan. Kunci hanya dibaca dari environment server atau berkas `.env` lokal. Kunci tidak boleh dikirim melalui chat dan tidak boleh dimasukkan ke repository.
 
 ## Menjalankan pengujian lokal
 
@@ -311,4 +333,4 @@ Probabilitas model belum tentu terkalibrasi sempurna untuk keputusan bisnis nyat
 
 Nilai `pdays` sebesar 999 masih dipertahankan sebagai kode khusus dataset. Pengembangan berikutnya dapat memisahkan kode tersebut menjadi indikator belum pernah dihubungi dan jumlah hari sejak kontak terakhir.
 
-Hybrid search membuat pertanyaan sinonim dan parafrasa lebih mudah ditemukan, tetapi menambah unduhan model sekitar 130 MB pada bootstrap pertama serta kebutuhan RAM dan CPU. Kemiripan semantik juga dapat terlihat tinggi pada pertanyaan yang masih berkaitan dengan deposito walaupun konsepnya tidak didukung corpus, sehingga confidence gate dan batas konsep di luar cakupan tetap diperlukan. Syarat dan suku bunga deposito juga dapat berubah, sehingga corpus resmi perlu diunduh ulang secara berkala. Ketersediaan Gemini bergantung pada kuota dan batas layanan penyedia, walaupun sistem tetap dapat berjalan tanpa Gemini melalui router deterministik dan jawaban retrieval extractive.
+Hybrid search membuat pertanyaan sinonim dan parafrasa lebih mudah ditemukan, tetapi menambah unduhan model sekitar 130 MB pada bootstrap pertama serta kebutuhan RAM dan CPU. Kemiripan semantik juga dapat terlihat tinggi pada pertanyaan yang masih berkaitan dengan deposito walaupun konsepnya tidak didukung corpus, sehingga confidence gate dan batas konsep di luar cakupan tetap diperlukan. Syarat dan suku bunga deposito juga dapat berubah, sehingga corpus resmi perlu diunduh ulang secara berkala. Ketersediaan model bahasa bergantung pada kuota dan batas layanan penyedia, walaupun sistem tetap dapat berjalan tanpa model bahasa melalui router deterministik dan jawaban retrieval extractive.
